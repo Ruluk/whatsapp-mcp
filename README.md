@@ -18,7 +18,7 @@ Here's an example of what you can do when it's connected to Claude.
 
 ### Prerequisites
 
-- Go
+- Go 1.25+ (asdf users can use the project's `.tool-versions`, which pins Go 1.25.12)
 - Python 3.6+
 - Anthropic Claude Desktop app (or Cursor)
 - UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
@@ -43,6 +43,8 @@ Here's an example of what you can do when it's connected to Claude.
    ```
 
    The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
+
+   When updating Go dependencies, keep every direct and transitive module version at least 72 hours old. This reduces exposure to newly published supply-chain compromises.
 
    After approximately 20 days, you will might need to re-authenticate.
 
