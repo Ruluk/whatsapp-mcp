@@ -85,6 +85,11 @@ func NewMessageStore() (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
+
+		CREATE TABLE IF NOT EXISTS lid_mapping (
+			lid_jid TEXT PRIMARY KEY,
+			pn_jid TEXT NOT NULL
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -106,6 +111,110 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 		jid, name, lastMessageTime,
 	)
 	return err
+}
+
+// Store a LID to phone-number JID mapping in the database
+func (store *MessageStore) StoreLIDMapping(lidJID, pnJID string) error {
+	_, err := store.db.Exec(
+		"INSERT OR REPLACE INTO lid_mapping (lid_jid, pn_jid) VALUES (?, ?)",
+		lidJID, pnJID,
+	)
+	return err
+}
+
+func captureLIDMapping(client *whatsmeow.Client, messageStore *MessageStore, primary, alternate types.JID, logger waLog.Logger) {
+	if alternate.IsEmpty() {
+		alternate = resolveAlternateJID(client, primary)
+	}
+	if err := recordLIDMapping(messageStore, primary, alternate); err != nil {
+		logger.Warnf("Failed to store LID mapping: %v", err)
+	}
+}
+
+func backfillLIDMappings(messageStore *MessageStore, resolve func(types.JID) (types.JID, bool), logger waLog.Logger) {
+	storedLIDs, err := loadStoredLIDs(messageStore)
+	if err != nil {
+		logger.Errorf("Failed to find stored LIDs for backfill: %v", err)
+		return
+	}
+
+	resolved, unresolved := 0, 0
+	for _, rawLID := range storedLIDs {
+		lid, err := types.ParseJID(rawLID)
+		if err != nil || lid.Server != types.HiddenUserServer {
+			unresolved++
+			continue
+		}
+		phoneJID, found := resolve(lid)
+		if !found || phoneJID.IsEmpty() || phoneJID.Server != types.DefaultUserServer {
+			unresolved++
+			continue
+		}
+		if err := messageStore.StoreLIDMapping(lid.ToNonAD().String(), phoneJID.ToNonAD().String()); err != nil {
+			logger.Warnf("Failed to backfill LID mapping for %s: %v", lid, err)
+			unresolved++
+			continue
+		}
+		resolved++
+	}
+	logger.Infof("LID mapping backfill complete: %d resolved, %d unresolved", resolved, unresolved)
+}
+
+func loadStoredLIDs(messageStore *MessageStore) ([]string, error) {
+	rows, err := messageStore.db.Query(`
+		SELECT jid FROM chats WHERE jid LIKE '%@lid'
+		UNION
+		SELECT chat_jid FROM messages WHERE chat_jid LIKE '%@lid'
+		UNION
+		SELECT sender FROM messages WHERE sender LIKE '%@lid'
+		UNION
+		SELECT sender || '@lid' FROM messages WHERE sender != '' AND sender NOT LIKE '%@%'
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var storedLIDs []string
+	for rows.Next() {
+		var rawLID string
+		if err := rows.Scan(&rawLID); err != nil {
+			return nil, err
+		}
+		storedLIDs = append(storedLIDs, rawLID)
+	}
+	return storedLIDs, rows.Err()
+}
+
+func recordLIDMapping(messageStore *MessageStore, primary, alternate types.JID) error {
+	if primary.Server == types.HiddenUserServer && alternate.Server == types.DefaultUserServer {
+		return messageStore.StoreLIDMapping(primary.ToNonAD().String(), alternate.ToNonAD().String())
+	}
+	if primary.Server == types.DefaultUserServer && alternate.Server == types.HiddenUserServer {
+		return messageStore.StoreLIDMapping(alternate.ToNonAD().String(), primary.ToNonAD().String())
+	}
+	return nil
+}
+
+func resolveAlternateJID(client *whatsmeow.Client, jid types.JID) types.JID {
+	if client == nil || client.Store == nil || client.Store.LIDs == nil || jid.IsEmpty() {
+		return types.EmptyJID
+	}
+
+	var alternate types.JID
+	var err error
+	switch jid.Server {
+	case types.HiddenUserServer:
+		alternate, err = client.Store.LIDs.GetPNForLID(context.Background(), jid)
+	case types.DefaultUserServer:
+		alternate, err = client.Store.LIDs.GetLIDForPN(context.Background(), jid)
+	default:
+		return types.EmptyJID
+	}
+	if err != nil {
+		return types.EmptyJID
+	}
+	return alternate
 }
 
 // Store a message in the database
@@ -414,6 +523,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
+	captureLIDMapping(client, messageStore, msg.Info.Sender, msg.Info.SenderAlt, logger)
+	captureLIDMapping(client, messageStore, msg.Info.Chat, msg.Info.RecipientAlt, logger)
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
@@ -977,6 +1088,10 @@ func main() {
 		logger.Errorf("Failed to establish stable connection")
 		return
 	}
+	backfillLIDMappings(messageStore, func(lid types.JID) (types.JID, bool) {
+		phoneJID, err := client.Store.LIDs.GetPNForLID(context.Background(), lid)
+		return phoneJID, err == nil && !phoneJID.IsEmpty()
+	}, logger)
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
@@ -1099,6 +1214,13 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			logger.Warnf("Failed to parse JID %s: %v", chatJID, err)
 			continue
 		}
+		captureLIDMapping(client, messageStore, jid, types.EmptyJID, logger)
+
+		oldJID, oldJIDErr := types.ParseJID(conversation.GetOldJID())
+		newJID, newJIDErr := types.ParseJID(conversation.GetNewJID())
+		if oldJIDErr == nil && newJIDErr == nil {
+			captureLIDMapping(client, messageStore, oldJID, newJID, logger)
+		}
 
 		// Get appropriate chat name by passing the history sync conversation directly
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
@@ -1126,6 +1248,12 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			for _, msg := range messages {
 				if msg == nil || msg.Message == nil {
 					continue
+				}
+				if participant := msg.Message.GetKey().GetParticipant(); participant != "" {
+					participantJID, err := types.ParseJID(participant)
+					if err == nil {
+						captureLIDMapping(client, messageStore, participantJID, types.EmptyJID, logger)
+					}
 				}
 
 				// Extract text content
