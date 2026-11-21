@@ -23,7 +23,8 @@ import (
 	"bytes"
 
 	"go.mau.fi/whatsmeow"
-	waProto "go.mau.fi/whatsmeow/binary/proto"
+	waProto "go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -641,7 +642,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -708,6 +709,73 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
 		fmt.Println("Message sent", success, message)
+
+		// Store the sent message in database if successful
+		if success {
+			// Prepare chat JID
+			chatJID := req.Recipient
+			if !strings.Contains(chatJID, "@") {
+				chatJID = req.Recipient + "@s.whatsapp.net"
+			}
+
+			// Generate a unique message ID for sent messages
+			msgID := fmt.Sprintf("sent_%d", time.Now().UnixNano())
+
+			// Determine media info if sending media
+			var mediaType, filename string
+			if req.MediaPath != "" {
+				// Extract media type from file extension
+				fileExt := strings.ToLower(req.MediaPath[strings.LastIndex(req.MediaPath, ".")+1:])
+				switch fileExt {
+				case "jpg", "jpeg", "png", "gif", "webp":
+					mediaType = "image"
+				case "ogg":
+					mediaType = "audio"
+				case "mp4", "avi", "mov":
+					mediaType = "video"
+				default:
+					mediaType = "document"
+				}
+				filename = req.MediaPath[strings.LastIndex(req.MediaPath, "/")+1:]
+			}
+
+			// Store the sent message
+			err := messageStore.StoreMessage(
+				msgID,                // message ID
+				chatJID,              // chat JID
+				client.Store.ID.User, // sender (your WhatsApp ID)
+				req.Message,          // content
+				time.Now(),           // timestamp
+				true,                 // isFromMe = true
+				mediaType,            // mediaType
+				filename,             // filename
+				"",                   // url (empty for sent messages)
+				nil,                  // mediaKey
+				nil,                  // fileSHA256
+				nil,                  // fileEncSHA256
+				0,                    // fileLength
+			)
+
+			if err != nil {
+				fmt.Printf("Failed to store sent message in database: %v\n", err)
+			} else {
+				// Log the stored message similar to incoming messages
+				timestamp := time.Now().Format("2006-01-02 15:04:05")
+				if mediaType != "" {
+					fmt.Printf("[%s] → %s: [%s: %s] %s\n", timestamp, req.Recipient, mediaType, filename, req.Message)
+				} else if req.Message != "" {
+					fmt.Printf("[%s] → %s: %s\n", timestamp, req.Recipient, req.Message)
+				}
+			}
+
+			// Update chat with the new message timestamp
+			name := req.Recipient // Simple fallback name
+			err = messageStore.StoreChat(chatJID, name, time.Now())
+			if err != nil {
+				fmt.Printf("Failed to update chat: %v\n", err)
+			}
+		}
+
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -800,14 +868,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -817,6 +885,13 @@ func main() {
 			logger.Errorf("Failed to get device: %v", err)
 			return
 		}
+	}
+
+	// If WhatsApp temporarily rejects the embedded client version with 405, set this to true
+	// only after replacing the value with a known-accepted version that is at least 72 hours old.
+	const enableWAVersionOverride = false
+	if enableWAVersionOverride {
+		store.SetWAVersion(store.WAVersionContainer{2, 3000, 1043423438})
 	}
 
 	// Create client instance
@@ -973,7 +1048,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1063,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
@@ -1290,14 +1365,6 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 	return duration, waveform, nil
 }
 
-// min returns the smaller of x or y
-func min(x, y int) int {
-	if x < y {
-		return x
-	}
-	return y
-}
-
 // placeholderWaveform generates a synthetic waveform for WhatsApp voice messages
 // that appears natural with some variability based on the duration
 func placeholderWaveform(duration uint32) []byte {
@@ -1305,11 +1372,7 @@ func placeholderWaveform(duration uint32) []byte {
 	const waveformLength = 64
 	waveform := make([]byte, waveformLength)
 
-	// Seed the random number generator for consistent results with the same duration
-	rand.Seed(int64(duration))
-
-	// Create a more natural looking waveform with some patterns and variability
-	// rather than completely random values
+	r := rand.New(rand.NewSource(int64(duration)))
 
 	// Base amplitude and frequency - longer messages get faster frequency
 	baseAmplitude := 35.0
@@ -1325,7 +1388,7 @@ func placeholderWaveform(duration uint32) []byte {
 		val += (baseAmplitude / 2) * math.Sin(pos*math.Pi*frequencyFactor*16)
 
 		// Add some randomness to make it look more natural
-		val += (rand.Float64() - 0.5) * 15
+		val += (r.Float64() - 0.5) * 15
 
 		// Add some fade-in and fade-out effects
 		fadeInOut := math.Sin(pos * math.Pi)
